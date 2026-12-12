@@ -1,0 +1,23 @@
+name: publish-mcp
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mcp-publisher v1.8.1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.8.1 -R modelcontextprotocol/registry -p mcp-publisher_linux_amd64.tar.gz
+          tar xz -f mcp-publisher_linux_amd64.tar.gz mcp-publisher
+      - name: Login (GitHub OIDC)
+        run: ./mcp-publisher login github-oidc
+      - name: Publish
+        run: ./mcp-publisher publish
