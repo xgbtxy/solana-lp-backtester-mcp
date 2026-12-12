@@ -25,6 +25,11 @@ export type DataSource =
   | "coingecko-pro"
   | "coingecko-onchain"
   | "geckoterminal-v2"
+  | "dexscreener-solana"
+  | "raydium-v3"
+  | "meteora-dlmm"
+  | "coinbase-exchange"
+  | "kraken-spot"
   | "dex-enrichment"
   | "offline-fixture";
 

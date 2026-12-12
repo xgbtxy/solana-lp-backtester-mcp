@@ -1,4 +1,5 @@
 import {
+  SOLANA_WSOL_MINT,
   type DataSource,
   type OhlcvCandle,
   type PoolSnapshot,
@@ -253,6 +254,7 @@ export class CoinGeckoSolanaClient {
   private readonly explicitSource?: DataSource;
   private readonly timeoutMs: number;
   private readonly memCache = new Map<string, { exp: number; val: unknown }>();
+  private readonly lastPoolByAddress = new Map<string, PoolSnapshot>();
 
   constructor(cfg: MarketDataClientConfig = {}) {
     this.apiKey = (cfg.apiKey ?? "").trim();
@@ -450,6 +452,321 @@ export class CoinGeckoSolanaClient {
     throw new Error(`Market data upstream failed for ${path.split("?")[0]}: ${lastError} (HTTP ${lastStatus})`);
   }
 
+  private rememberPool(snapshot: PoolSnapshot): PoolSnapshot {
+    if (this.lastPoolByAddress.size >= MAX_MEM_CACHE) {
+      const oldest = this.lastPoolByAddress.keys().next().value;
+      if (oldest !== undefined) this.lastPoolByAddress.delete(oldest);
+    }
+    this.lastPoolByAddress.set(snapshot.address, snapshot);
+    return snapshot;
+  }
+
+  private async fetchPublicJson(url: string, headers: Record<string, string> = {}): Promise<unknown | null> {
+    const cacheKey = `pubjson:${url}`;
+    const cached = await this.readCached<unknown>(cacheKey);
+    if (cached !== null) return cached;
+
+    try {
+      const res = await this.fetchRawWithTimeout(url, {
+        accept: "application/json",
+        "user-agent": "solana-lp-backtester-mcp/0.1.0",
+        ...headers,
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+      const json = await this.readBoundedJson(res);
+      return await this.writeCached(cacheKey, json);
+    } catch {
+      return null;
+    }
+  }
+
+  private parseDexScreenerPair(
+    raw: unknown,
+    endpoint: string,
+  ): PoolSnapshot | null {
+    if (!raw || typeof raw !== "object") return null;
+    const p = raw as Record<string, unknown>;
+    if (String(p.chainId ?? "").toLowerCase() !== "solana") return null;
+    const address = typeof p.pairAddress === "string" ? p.pairAddress.trim() : "";
+    if (!address) return null;
+
+    const rawDexId = String(p.dexId ?? "solana-dex").toLowerCase();
+    const labels = Array.isArray(p.labels)
+      ? p.labels.map((l) => String(l).toLowerCase())
+      : [];
+    const dexId =
+      rawDexId === "raydium" && labels.some((l) => l.includes("clmm") || l.includes("concentrated"))
+        ? "raydium-clmm"
+        : rawDexId === "meteora" && labels.some((l) => l.includes("damm"))
+          ? "meteora-damm"
+          : rawDexId;
+    const defFee = defaultDexFeeProfile(dexId);
+
+    const baseObj = (p.baseToken ?? {}) as Record<string, unknown>;
+    const quoteObj = (p.quoteToken ?? {}) as Record<string, unknown>;
+    const baseSym = String(baseObj.symbol ?? "BASE").trim() || "BASE";
+    const quoteSym = String(quoteObj.symbol ?? "QUOTE").trim() || "QUOTE";
+
+    const basePriceUsd = toNum(p.priceUsd);
+    const priceNative = toNum(p.priceNative);
+    const quotePriceUsd =
+      priceNative > 0 && basePriceUsd > 0 ? basePriceUsd / priceNative : 1;
+    const priceQuotePerBase =
+      priceNative > 0
+        ? priceNative
+        : quotePriceUsd > 0
+          ? basePriceUsd / quotePriceUsd
+          : basePriceUsd;
+
+    const liqObj = (p.liquidity ?? {}) as Record<string, unknown>;
+    const volObj = (p.volume ?? {}) as Record<string, unknown>;
+    const tx24 = ((p.txns as Record<string, unknown> | undefined)?.h24 ?? {}) as Record<
+      string,
+      unknown
+    >;
+    const pctObj = (p.priceChange ?? {}) as Record<string, unknown>;
+    const createdMs = toNumOrNull(p.pairCreatedAt);
+
+    return {
+      address,
+      name: `${baseSym} / ${quoteSym}`,
+      dexId,
+      dexName: defFee.dexDisplayName ?? dexId,
+      poolKind: defFee.poolKind,
+      baseToken: {
+        mint: String(baseObj.address ?? "").trim(),
+        symbol: baseSym,
+        name: typeof baseObj.name === "string" ? baseObj.name : null,
+      },
+      quoteToken: {
+        mint: String(quoteObj.address ?? "").trim(),
+        symbol: quoteSym,
+        name: typeof quoteObj.name === "string" ? quoteObj.name : null,
+      },
+      basePriceUsd,
+      quotePriceUsd,
+      priceQuotePerBase,
+      reserveUsd: Math.max(0, toNum(liqObj.usd)),
+      volume24hUsd: Math.max(0, toNum(volObj.h24)),
+      volume6hUsd: Math.max(0, toNum(volObj.h6)),
+      volume1hUsd: Math.max(0, toNum(volObj.h1)),
+      buys24h: Math.max(0, Math.trunc(toNum(tx24.buys))),
+      sells24h: Math.max(0, Math.trunc(toNum(tx24.sells))),
+      priceChange24hPct: toNum(pctObj.h24),
+      priceChange1hPct: toNum(pctObj.h1),
+      fdvUsd: toNumOrNull(p.fdv),
+      marketCapUsd: toNumOrNull(p.marketCap),
+      poolCreatedAt: createdMs !== null && createdMs > 0 ? new Date(createdMs).toISOString() : null,
+      feeRate: defFee.feeRate,
+      protocolFeeCut: defFee.protocolFeeCut,
+      dlmmBinStepBps: defFee.dlmmBinStepBps ?? null,
+      feeTierSource: defFee.feeTierSource,
+      dataSource: this.explicitSource ?? "dexscreener-solana",
+      endpoint,
+    };
+  }
+
+  private parseRaydiumV3Pool(raw: unknown, endpoint: string): PoolSnapshot | null {
+    if (!raw || typeof raw !== "object") return null;
+    const item = raw as Record<string, unknown>;
+    const address = typeof item.id === "string" ? item.id.trim() : "";
+    if (!address) return null;
+
+    const pType = String(item.type ?? "").toLowerCase();
+    const isClmm = pType.includes("concentrated");
+    const dexId = isClmm ? "raydium-clmm" : "raydium";
+    const defFee = defaultDexFeeProfile(dexId);
+
+    const mintA = (item.mintA ?? {}) as Record<string, unknown>;
+    const mintB = (item.mintB ?? {}) as Record<string, unknown>;
+    const baseSym = String(mintA.symbol ?? "BASE").trim() || "BASE";
+    const quoteSym = String(mintB.symbol ?? "QUOTE").trim() || "QUOTE";
+
+    const tvl = Math.max(0, toNum(item.tvl));
+    const price = toNum(item.price);
+    const amtA = toNum(item.mintAmountA);
+    const amtB = toNum(item.mintAmountB);
+    const denom = amtA * price + amtB;
+    const quotePriceUsd = tvl > 0 && denom > 0 ? tvl / denom : 1;
+    const basePriceUsd = price > 0 ? price * quotePriceUsd : 0;
+
+    const rawFeeRate = toNum(item.feeRate);
+    const hasFeeRate = rawFeeRate > 0 && rawFeeRate <= 0.1;
+    const dayObj = (item.day ?? {}) as Record<string, unknown>;
+
+    return {
+      address,
+      name: `${baseSym === "WSOL" ? "SOL" : baseSym} / ${quoteSym}`,
+      dexId,
+      dexName: defFee.dexDisplayName ?? "Raydium",
+      poolKind: isClmm ? "clmm" : "amm_v2",
+      baseToken: {
+        mint: String(mintA.address ?? "").trim(),
+        symbol: baseSym === "WSOL" ? "SOL" : baseSym,
+        name: typeof mintA.name === "string" ? mintA.name : null,
+      },
+      quoteToken: {
+        mint: String(mintB.address ?? "").trim(),
+        symbol: quoteSym,
+        name: typeof mintB.name === "string" ? mintB.name : null,
+      },
+      basePriceUsd,
+      quotePriceUsd,
+      priceQuotePerBase: price > 0 ? price : basePriceUsd,
+      reserveUsd: tvl,
+      volume24hUsd: Math.max(0, toNum(dayObj.volume)),
+      volume6hUsd: 0,
+      volume1hUsd: 0,
+      buys24h: 0,
+      sells24h: 0,
+      priceChange24hPct: 0,
+      priceChange1hPct: 0,
+      fdvUsd: null,
+      marketCapUsd: null,
+      poolCreatedAt: null,
+      feeRate: hasFeeRate ? rawFeeRate : defFee.feeRate,
+      protocolFeeCut: defFee.protocolFeeCut,
+      dlmmBinStepBps: null,
+      feeTierSource: hasFeeRate ? "raydium-v3" : defFee.feeTierSource,
+      dataSource: this.explicitSource ?? "raydium-v3",
+      endpoint,
+    };
+  }
+
+  private sortFallbackPools(pools: PoolSnapshot[], preferReserve = false): PoolSnapshot[] {
+    return [...pools].sort((a, b) => {
+      const aMajor = /raydium|orca|meteora/i.test(a.dexId) ? 1 : 0;
+      const bMajor = /raydium|orca|meteora/i.test(b.dexId) ? 1 : 0;
+      if (aMajor !== bMajor) return bMajor - aMajor;
+      return preferReserve ? b.reserveUsd - a.reserveUsd : b.volume24hUsd - a.volume24hUsd;
+    });
+  }
+
+  private async fallbackPoolByAddress(target: string): Promise<PoolSnapshot | null> {
+    const pairEndpoint = `/latest/dex/pairs/solana/${target}`;
+    const pairJson = (await this.fetchPublicJson(
+      `https://api.dexscreener.com/latest/dex/pairs/solana/${encodeURIComponent(target)}`,
+    )) as { pairs?: unknown[] } | null;
+    const pairCandidates = (Array.isArray(pairJson?.pairs) ? pairJson.pairs : [])
+      .map((item) => this.parseDexScreenerPair(item, pairEndpoint))
+      .filter((x): x is PoolSnapshot => x !== null);
+    if (pairCandidates.length > 0) {
+      const sorted = this.sortFallbackPools(pairCandidates, true);
+      return this.rememberPool(await this.enrichPoolIfNeeded(sorted[0], null));
+    }
+
+    const tokEndpoint = `/latest/dex/tokens/${target}`;
+    const tokJson = (await this.fetchPublicJson(
+      `https://api.dexscreener.com/latest/dex/tokens/${encodeURIComponent(target)}`,
+    )) as { pairs?: unknown[] } | null;
+    const tokCandidates = (Array.isArray(tokJson?.pairs) ? tokJson.pairs : [])
+      .map((item) => this.parseDexScreenerPair(item, tokEndpoint))
+      .filter((x): x is PoolSnapshot => x !== null);
+    if (tokCandidates.length > 0) {
+      const sorted = this.sortFallbackPools(tokCandidates, true);
+      return this.rememberPool(await this.enrichPoolIfNeeded(sorted[0], null));
+    }
+
+    const rayJson = (await this.fetchPublicJson(
+      `https://api-v3.raydium.io/pools/info/ids?ids=${encodeURIComponent(target)}`,
+    )) as { data?: unknown[] } | null;
+    const rayFirst = Array.isArray(rayJson?.data) ? rayJson.data[0] : null;
+    const raySnap = this.parseRaydiumV3Pool(rayFirst, "/pools/info/ids");
+    if (raySnap) {
+      return this.rememberPool(raySnap);
+    }
+
+    return null;
+  }
+
+  private async fallbackSearchPools(query: string): Promise<PoolSnapshot[]> {
+    const searchEndpoint = "/latest/dex/search";
+    const dsJson = (await this.fetchPublicJson(
+      `https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(query)}`,
+    )) as { pairs?: unknown[] } | null;
+    const dsPools = (Array.isArray(dsJson?.pairs) ? dsJson.pairs : [])
+      .map((item) => this.parseDexScreenerPair(item, searchEndpoint))
+      .filter((x): x is PoolSnapshot => x !== null);
+    if (dsPools.length > 0) {
+      return this.sortFallbackPools(dsPools, false);
+    }
+
+    const rayJson = (await this.fetchPublicJson(
+      "https://api-v3.raydium.io/pools/info/list?poolType=all&poolSortField=volume24h&sortType=desc&pageSize=30&page=1",
+    )) as { data?: { data?: unknown[] } } | null;
+    const rayItems = Array.isArray(rayJson?.data?.data) ? rayJson.data.data : [];
+    const tokens = query
+      .toLowerCase()
+      .split(/[\s/\-_]+/)
+      .filter(Boolean);
+    const rayPools = rayItems
+      .map((item) => this.parseRaydiumV3Pool(item, "/pools/info/list"))
+      .filter((x): x is PoolSnapshot => {
+        if (!x) return false;
+        if (tokens.length === 0) return true;
+        const hay = `${x.name} ${x.baseToken.symbol} ${x.quoteToken.symbol} ${x.dexId}`.toLowerCase();
+        return tokens.every((t) => hay.includes(t) || (t === "sol" && hay.includes("wsol")));
+      });
+    return this.sortFallbackPools(rayPools, false);
+  }
+
+  private async fallbackTopSolanaPools(
+    dexFilter: "all" | "raydium" | "orca" | "meteora",
+    minReserve: number,
+    limit: number,
+  ): Promise<{ pools: PoolSnapshot[]; dataSource: DataSource; endpoint: string } | null> {
+    const dsEndpoint = `/latest/dex/tokens/${SOLANA_WSOL_MINT}`;
+    const dsJson = (await this.fetchPublicJson(
+      `https://api.dexscreener.com/latest/dex/tokens/${SOLANA_WSOL_MINT}`,
+    )) as { pairs?: unknown[] } | null;
+    const dsPools = this.sortFallbackPools(
+      (Array.isArray(dsJson?.pairs) ? dsJson.pairs : [])
+        .map((item) => this.parseDexScreenerPair(item, dsEndpoint))
+        .filter((x): x is PoolSnapshot => {
+          if (!x) return false;
+          if (x.reserveUsd < minReserve) return false;
+          if (dexFilter !== "all" && !x.dexId.toLowerCase().includes(dexFilter)) return false;
+          return true;
+        }),
+      false,
+    );
+    if (dsPools.length > 0) {
+      for (const p of dsPools) this.rememberPool(p);
+      return {
+        pools: dsPools.slice(0, limit),
+        dataSource: dsPools[0].dataSource,
+        endpoint: dsEndpoint,
+      };
+    }
+
+    if (dexFilter === "all" || dexFilter === "raydium") {
+      const rayEndpoint = "/pools/info/list";
+      const rayJson = (await this.fetchPublicJson(
+        "https://api-v3.raydium.io/pools/info/list?poolType=all&poolSortField=volume24h&sortType=desc&pageSize=30&page=1",
+      )) as { data?: { data?: unknown[] } } | null;
+      const rayItems = Array.isArray(rayJson?.data?.data) ? rayJson.data.data : [];
+      const rayPools = this.sortFallbackPools(
+        rayItems
+          .map((item) => this.parseRaydiumV3Pool(item, rayEndpoint))
+          .filter((x): x is PoolSnapshot => x !== null && x.reserveUsd >= minReserve),
+        false,
+      );
+      if (rayPools.length > 0) {
+        for (const p of rayPools) this.rememberPool(p);
+        return {
+          pools: rayPools.slice(0, limit),
+          dataSource: rayPools[0].dataSource,
+          endpoint: rayEndpoint,
+        };
+      }
+    }
+
+    return null;
+  }
+
   async topSolanaPools(opts?: {
     dexFilter?: "all" | "raydium" | "orca" | "meteora";
     minReserveUsd?: number;
@@ -478,9 +795,15 @@ export class CoinGeckoSolanaClient {
     }
 
     if (!rawPayload) {
-      const res = await this.requestOnchainJson(usedEndpoint);
-      rawPayload = res.json;
-      source = res.dataSource;
+      try {
+        const res = await this.requestOnchainJson(usedEndpoint);
+        rawPayload = res.json;
+        source = res.dataSource;
+      } catch (err) {
+        const fb = await this.fallbackTopSolanaPools(dexFilter, minReserve, limit);
+        if (fb) return fb;
+        throw err;
+      }
     }
 
     const body = (rawPayload ?? {}) as { data?: unknown; included?: unknown };
@@ -506,6 +829,8 @@ export class CoinGeckoSolanaClient {
       if (aMajor !== bMajor) return bMajor - aMajor;
       return b.volume24hUsd - a.volume24hUsd;
     });
+
+    for (const p of parsed) this.rememberPool(p);
 
     return {
       pools: parsed.slice(0, limit),
@@ -550,14 +875,12 @@ export class CoinGeckoSolanaClient {
     };
   }
 
-  async resolvePool(rawTarget?: string): Promise<PoolSnapshot> {
-    const cleaned = validatePoolTarget(rawTarget && rawTarget.trim() ? rawTarget : "SOL/USDC");
-    const alias = CANONICAL_POOL_ALIASES[cleaned.toLowerCase()];
-    const target = alias ?? cleaned;
+  async getPoolByAddress(poolAddress: string): Promise<PoolSnapshot | null> {
+    const target = validatePoolTarget(poolAddress);
+    if (!BASE58_ADDR_RE.test(target)) return null;
 
-    // 1. Direct Base58 Solana address (pool address first, then token mint pools)
-    if (BASE58_ADDR_RE.test(target)) {
-      const poolPath = `/networks/solana/pools/${encodeURIComponent(target)}?include=base_token,quote_token,dex`;
+    const poolPath = `/networks/solana/pools/${encodeURIComponent(target)}?include=base_token,quote_token,dex`;
+    try {
       const poolRes = await this.requestOnchainJson(poolPath);
       if (poolRes.status === 200 && poolRes.json) {
         const body = poolRes.json as { data?: Record<string, unknown>; included?: unknown };
@@ -570,7 +893,7 @@ export class CoinGeckoSolanaClient {
             `/networks/solana/pools/${target}`,
           );
           if (p) {
-            return this.enrichPoolIfNeeded(p.snapshot, p.coingeckoFeePct);
+            return this.rememberPool(await this.enrichPoolIfNeeded(p.snapshot, p.coingeckoFeePct));
           }
         }
       }
@@ -602,43 +925,243 @@ export class CoinGeckoSolanaClient {
             return b.snapshot.reserveUsd - a.snapshot.reserveUsd;
           });
           const best = candidates[0];
-          return this.enrichPoolIfNeeded(best.snapshot, best.coingeckoFeePct);
+          return this.rememberPool(
+            await this.enrichPoolIfNeeded(best.snapshot, best.coingeckoFeePct),
+          );
+        }
+      }
+      return null;
+    } catch (err) {
+      const fb = await this.fallbackPoolByAddress(target);
+      if (fb) return fb;
+      throw err;
+    }
+  }
+
+  async searchPools(query: string): Promise<PoolSnapshot[]> {
+    const target = validatePoolTarget(query);
+    const searchPath = `/search/pools?query=${encodeURIComponent(target)}&network=solana&include=base_token,quote_token,dex`;
+    try {
+      const searchRes = await this.requestOnchainJson(searchPath);
+      if (searchRes.status === 200 && searchRes.json) {
+        const body = searchRes.json as { data?: unknown[]; included?: unknown };
+        const idx = buildIncludedIndex(body.included);
+        const candidates = (Array.isArray(body.data) ? body.data : [])
+          .map((n) =>
+            n && typeof n === "object"
+              ? parseRawPoolNode(
+                  n as Record<string, unknown>,
+                  idx,
+                  searchRes.dataSource,
+                  "/search/pools",
+                )
+              : null,
+          )
+          .filter((x): x is NonNullable<typeof x> => x !== null);
+
+        if (candidates.length > 0) {
+          candidates.sort((a, b) => {
+            const aPref = /raydium|orca|meteora/i.test(a.snapshot.dexId) ? 1 : 0;
+            const bPref = /raydium|orca|meteora/i.test(b.snapshot.dexId) ? 1 : 0;
+            if (aPref !== bPref) return bPref - aPref;
+            return b.snapshot.volume24hUsd - a.snapshot.volume24hUsd;
+          });
+          const best = candidates[0];
+          const enriched = this.rememberPool(
+            await this.enrichPoolIfNeeded(best.snapshot, best.coingeckoFeePct),
+          );
+          return [enriched, ...candidates.slice(1).map((c) => this.rememberPool(c.snapshot))];
+        }
+      }
+      return [];
+    } catch (err) {
+      const fb = await this.fallbackSearchPools(target);
+      if (fb.length > 0) {
+        const best = this.rememberPool(await this.enrichPoolIfNeeded(fb[0], null));
+        return [best, ...fb.slice(1).map((p) => this.rememberPool(p))];
+      }
+      throw err;
+    }
+  }
+
+  async resolvePool(rawTarget?: string): Promise<PoolSnapshot> {
+    const cleaned = validatePoolTarget(rawTarget && rawTarget.trim() ? rawTarget : "SOL/USDC");
+    const alias = CANONICAL_POOL_ALIASES[cleaned.toLowerCase()];
+    const target = alias ?? cleaned;
+
+    // 1. Direct Base58 Solana address (pool address first, then token mint pools)
+    if (BASE58_ADDR_RE.test(target)) {
+      const byAddr = await this.getPoolByAddress(target);
+      if (byAddr) return byAddr;
+    }
+
+    // 2. Search pools by ticker / pair query
+    const found = await this.searchPools(target);
+    if (found.length > 0) {
+      return found[0];
+    }
+
+    throw new Error(`No Solana liquidity pool found on CoinGecko Onchain for "${cleaned}"`);
+  }
+
+  private async fallbackOhlcv(
+    poolAddress: string,
+    timeframe: "day" | "hour",
+    limit: number,
+  ): Promise<{ candles: OhlcvCandle[]; dataSource: DataSource; endpoint: string } | null> {
+    const pool = this.lastPoolByAddress.get(poolAddress);
+
+    // 1. Meteora DLMM native OHLCV endpoint
+    if (
+      (pool && pool.dexId.toLowerCase().includes("meteora") && !pool.dexId.toLowerCase().includes("damm")) ||
+      poolAddress === CANONICAL_POOL_ALIASES["meteora-sol-usdc"]
+    ) {
+      const tfParam = timeframe === "hour" ? "1h" : "24h";
+      const metEndpoint = `/pools/${poolAddress}/ohlcv?timeframe=${tfParam}`;
+      const metJson = (await this.fetchPublicJson(
+        `https://dlmm.datapi.meteora.ag/pools/${encodeURIComponent(poolAddress)}/ohlcv?timeframe=${tfParam}`,
+      )) as { data?: Array<Record<string, unknown>> } | null;
+      const rows = Array.isArray(metJson?.data) ? metJson.data : [];
+      const candles = rows
+        .map((r) => {
+          const timestamp = Math.trunc(Number(r.timestamp));
+          const open = Number(r.open);
+          const high = Number(r.high);
+          const low = Number(r.low);
+          const close = Number(r.close);
+          const volumeUsd = Math.max(0, Number(r.volume ?? 0));
+          if (![timestamp, open, high, low, close].every(Number.isFinite) || timestamp <= 0 || close <= 0) {
+            return null;
+          }
+          return {
+            timestamp,
+            open,
+            high: Math.max(high, open, close, low),
+            low: Math.min(low, open, close, high),
+            close,
+            volumeUsd,
+          };
+        })
+        .filter((c): c is OhlcvCandle => c !== null)
+        .sort((a, b) => a.timestamp - b.timestamp)
+        .slice(-limit);
+      if (candles.length >= 2) {
+        return {
+          candles,
+          dataSource: this.explicitSource ?? "meteora-dlmm",
+          endpoint: metEndpoint,
+        };
+      }
+    }
+
+    // 2. Spot CEX USD OHLCV fallback for USD/USDC/USDT-quoted Solana bluechip pairs
+    const isCanonicalSol = Object.values(CANONICAL_POOL_ALIASES).includes(poolAddress);
+    const rawBase = pool?.baseToken.symbol ?? (isCanonicalSol ? "SOL" : "");
+    const rawQuote = pool?.quoteToken.symbol ?? (isCanonicalSol ? "USDC" : "");
+    const normBase = rawBase.toUpperCase() === "WSOL" ? "SOL" : rawBase.toUpperCase();
+    const normQuote = rawQuote.toUpperCase();
+    const isUsdQuote = ["USDC", "USDT", "USD", "PYUSD", "USDS"].includes(normQuote);
+
+    if (normBase && /^[A-Z0-9]{2,12}$/.test(normBase) && isUsdQuote) {
+      // 2a. Coinbase Exchange candles: [time, low, high, open, close, baseVolume]
+      const gran = timeframe === "hour" ? 3600 : 86400;
+      const cbEndpoint = `/products/${normBase}-USD/candles?granularity=${gran}`;
+      const cbJson = await this.fetchPublicJson(
+        `https://api.exchange.coinbase.com${cbEndpoint}`,
+      );
+      if (Array.isArray(cbJson)) {
+        const dedup = new Map<number, OhlcvCandle>();
+        for (const r of cbJson) {
+          if (!Array.isArray(r) || r.length < 6) continue;
+          const timestamp = Math.trunc(Number(r[0]));
+          const low = Number(r[1]);
+          const high = Number(r[2]);
+          const open = Number(r[3]);
+          const close = Number(r[4]);
+          const baseVol = Number(r[5]);
+          if (
+            ![timestamp, open, high, low, close, baseVol].every(Number.isFinite) ||
+            timestamp <= 0 ||
+            open <= 0 ||
+            high <= 0 ||
+            low <= 0 ||
+            close <= 0
+          ) {
+            continue;
+          }
+          dedup.set(timestamp, {
+            timestamp,
+            open,
+            high: Math.max(high, open, close, low),
+            low: Math.min(low, open, close, high),
+            close,
+            volumeUsd: Math.max(0, baseVol * close),
+          });
+        }
+        const candles = [...dedup.values()]
+          .sort((a, b) => a.timestamp - b.timestamp)
+          .slice(-limit);
+        if (candles.length >= 2) {
+          return {
+            candles,
+            dataSource: this.explicitSource ?? "coinbase-exchange",
+            endpoint: `/products/${normBase}-USD/candles`,
+          };
+        }
+      }
+
+      // 2b. Kraken Spot OHLC: [time, open, high, low, close, vwap, baseVolume, count]
+      const krInterval = timeframe === "hour" ? 60 : 1440;
+      const krEndpoint = `/0/public/OHLC?pair=${normBase}USD&interval=${krInterval}`;
+      const krJson = (await this.fetchPublicJson(
+        `https://api.kraken.com${krEndpoint}`,
+      )) as { error?: unknown[]; result?: Record<string, unknown> } | null;
+      const resObj = krJson?.result;
+      if (resObj && typeof resObj === "object") {
+        const pairKey = Object.keys(resObj).find((k) => k !== "last");
+        const rows = pairKey && Array.isArray(resObj[pairKey]) ? (resObj[pairKey] as unknown[]) : [];
+        const dedup = new Map<number, OhlcvCandle>();
+        for (const r of rows) {
+          if (!Array.isArray(r) || r.length < 7) continue;
+          const timestamp = Math.trunc(Number(r[0]));
+          const open = Number(r[1]);
+          const high = Number(r[2]);
+          const low = Number(r[3]);
+          const close = Number(r[4]);
+          const baseVol = Number(r[6]);
+          if (
+            ![timestamp, open, high, low, close, baseVol].every(Number.isFinite) ||
+            timestamp <= 0 ||
+            open <= 0 ||
+            high <= 0 ||
+            low <= 0 ||
+            close <= 0
+          ) {
+            continue;
+          }
+          dedup.set(timestamp, {
+            timestamp,
+            open,
+            high: Math.max(high, open, close, low),
+            low: Math.min(low, open, close, high),
+            close,
+            volumeUsd: Math.max(0, baseVol * close),
+          });
+        }
+        const candles = [...dedup.values()]
+          .sort((a, b) => a.timestamp - b.timestamp)
+          .slice(-limit);
+        if (candles.length >= 2) {
+          return {
+            candles,
+            dataSource: this.explicitSource ?? "kraken-spot",
+            endpoint: "/0/public/OHLC",
+          };
         }
       }
     }
 
-    // 2. Search pools by ticker / pair query
-    const searchPath = `/search/pools?query=${encodeURIComponent(target)}&network=solana&include=base_token,quote_token,dex`;
-    const searchRes = await this.requestOnchainJson(searchPath);
-    if (searchRes.status === 200 && searchRes.json) {
-      const body = searchRes.json as { data?: unknown[]; included?: unknown };
-      const idx = buildIncludedIndex(body.included);
-      const candidates = (Array.isArray(body.data) ? body.data : [])
-        .map((n) =>
-          n && typeof n === "object"
-            ? parseRawPoolNode(
-                n as Record<string, unknown>,
-                idx,
-                searchRes.dataSource,
-                "/search/pools",
-              )
-            : null,
-        )
-        .filter((x): x is NonNullable<typeof x> => x !== null);
-
-      if (candidates.length > 0) {
-        candidates.sort((a, b) => {
-          const aPref = /raydium|orca|meteora/i.test(a.snapshot.dexId) ? 1 : 0;
-          const bPref = /raydium|orca|meteora/i.test(b.snapshot.dexId) ? 1 : 0;
-          if (aPref !== bPref) return bPref - aPref;
-          return b.snapshot.volume24hUsd - a.snapshot.volume24hUsd;
-        });
-        const best = candidates[0];
-        return this.enrichPoolIfNeeded(best.snapshot, best.coingeckoFeePct);
-      }
-    }
-
-    throw new Error(`No Solana liquidity pool found on CoinGecko Onchain for "${cleaned}"`);
+    return null;
   }
 
   async fetchPoolOhlcv(
@@ -649,7 +1172,16 @@ export class CoinGeckoSolanaClient {
     const safeTf = timeframe === "hour" ? "hour" : "day";
     const safeLim = Math.min(180, Math.max(10, Math.trunc(Number(limit) || 45)));
     const path = `/networks/solana/pools/${encodeURIComponent(poolAddress)}/ohlcv/${safeTf}?limit=${safeLim}`;
-    const res = await this.requestOnchainJson(path);
+
+    let res: { json: unknown; dataSource: DataSource; status: number };
+    try {
+      res = await this.requestOnchainJson(path);
+    } catch (err) {
+      const fb = await this.fallbackOhlcv(poolAddress, safeTf, safeLim);
+      if (fb) return fb;
+      throw err;
+    }
+
     const candles = res.status === 200 && res.json ? parseOhlcvResponse(res.json) : [];
     if (candles.length === 0) {
       throw new Error(`No historical OHLCV candles returned for Solana pool ${poolAddress}`);

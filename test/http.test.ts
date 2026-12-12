@@ -677,4 +677,149 @@ describe("Module C.2 — Hono HTTP Routes, Solana Blinks v2, Fail-Closed x402 & 
       }
     }
   });
+
+  it("52. falls back to DexScreener Solana API, Raydium v3, and spot OHLCV when both CoinGecko and GeckoTerminal return HTTP 429", async () => {
+    const fixture = createFixtureFetcher();
+    const seenHosts: string[] = [];
+
+    const makeCbCandles = () =>
+      Array.from({ length: 30 }, (_, i) => {
+        const ts = 1794528000 + i * 86400;
+        const close = 58 + Math.sin(i * 0.4) * 3;
+        return [ts, close * 0.98, close * 1.02, close * 0.99, close, 120000];
+      });
+
+    const dsPairPayload = {
+      schemaVersion: "1.0.0",
+      pairs: [
+        {
+          chainId: "solana",
+          dexId: "raydium",
+          pairAddress: FIXTURE_POOLS.RAYDIUM_CLMM_SOL_USDC,
+          labels: ["CLMM"],
+          baseToken: {
+            address: "So11111111111111111111111111111111111111112",
+            name: "Wrapped SOL",
+            symbol: "SOL",
+          },
+          quoteToken: {
+            address: SOLANA_USDC_MINT,
+            name: "USD Coin",
+            symbol: "USDC",
+          },
+          priceNative: "58.25",
+          priceUsd: "58.25",
+          txns: { h24: { buys: 22000, sells: 20000 } },
+          volume: { h24: 10_500_000, h6: 2_500_000, h1: 420_000 },
+          priceChange: { h1: 0.4, h24: -0.5 },
+          liquidity: { usd: 4_800_000 },
+          pairCreatedAt: 1723699295000,
+        },
+      ],
+    };
+
+    // Case A: CoinGecko + GeckoTerminal 429 -> DexScreener + Coinbase Exchange fallback
+    const dsFallbackFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = new URL(String(input));
+      seenHosts.push(u.hostname);
+      if (u.hostname === "api.coingecko.com" || u.hostname === "api.geckoterminal.com") {
+        return new Response(JSON.stringify({ error: "rate limited" }), { status: 429 });
+      }
+      if (u.hostname === "api.dexscreener.com") {
+        return Response.json(dsPairPayload);
+      }
+      if (u.hostname === "api.exchange.coinbase.com") {
+        return Response.json(makeCbCandles());
+      }
+      return fixture(input, init);
+    }) as typeof fetch;
+
+    const engineA = new QuantEngine({
+      cg: new CoinGeckoSolanaClient({
+        fetcher: dsFallbackFetch,
+        cacheTtlMs: 0,
+        edgeCache: false,
+      }),
+      solana: new SolanaL1Client({ fetcher: fixture }),
+    });
+
+    const plan = await engineA.planLpPosition({ query: "SOL/USDC" });
+    expect(plan.attribution).toBe(ATTRIBUTION);
+    expect(plan.pool.address).toBe(FIXTURE_POOLS.RAYDIUM_CLMM_SOL_USDC);
+    expect(plan.pool.dataSource).toBe("dexscreener-solana");
+    expect(plan.stressMatrix).toHaveLength(9);
+    expect(seenHosts).toContain("api.geckoterminal.com");
+    expect(seenHosts).toContain("api.dexscreener.com");
+    expect(seenHosts).toContain("api.exchange.coinbase.com");
+
+    const topPools = await engineA.cg.topSolanaPools({ dexFilter: "raydium", limit: 5 });
+    expect(topPools.dataSource).toBe("dexscreener-solana");
+    expect(topPools.pools[0].address).toBe(FIXTURE_POOLS.RAYDIUM_CLMM_SOL_USDC);
+
+    const searched = await engineA.cg.searchPools("SOL/USDC");
+    expect(searched.length).toBeGreaterThan(0);
+    expect(searched[0].dataSource).toBe("dexscreener-solana");
+
+    // Case B: CoinGecko + GeckoTerminal + DexScreener all 429 -> Raydium v3 + Kraken fallback
+    const rayFallbackFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = new URL(String(input));
+      if (
+        u.hostname === "api.coingecko.com" ||
+        u.hostname === "api.geckoterminal.com" ||
+        u.hostname === "api.dexscreener.com" ||
+        u.hostname === "api.exchange.coinbase.com"
+      ) {
+        return new Response(JSON.stringify({ error: "rate limited" }), { status: 429 });
+      }
+      if (u.hostname === "api.kraken.com") {
+        return Response.json({
+          error: [],
+          result: {
+            SOLUSD: makeCbCandles().map(([ts, l, h, o, c]) => [
+              ts,
+              String(o),
+              String(h),
+              String(l),
+              String(c),
+              String(c),
+              "1500",
+              100,
+            ]),
+          },
+        });
+      }
+      if (u.hostname === "api-v3.raydium.io" && u.pathname.includes("/pools/info/ids")) {
+        return Response.json({
+          success: true,
+          data: [
+            {
+              id: FIXTURE_POOLS.RAYDIUM_CLMM_SOL_USDC,
+              type: "Concentrated",
+              mintA: { address: "So11111111111111111111111111111111111111112", symbol: "WSOL", name: "Wrapped SOL" },
+              mintB: { address: SOLANA_USDC_MINT, symbol: "USDC", name: "USD Coin" },
+              price: 58.1,
+              mintAmountA: 50000,
+              mintAmountB: 1800000,
+              feeRate: 0.0004,
+              tvl: 4_705_000,
+              day: { volume: 11_200_000 },
+            },
+          ],
+        });
+      }
+      return fixture(input, init);
+    }) as typeof fetch;
+
+    const cgB = new CoinGeckoSolanaClient({
+      fetcher: rayFallbackFetch,
+      cacheTtlMs: 0,
+      edgeCache: false,
+    });
+    const rayPool = await cgB.getPoolByAddress(FIXTURE_POOLS.RAYDIUM_CLMM_SOL_USDC);
+    expect(rayPool?.dataSource).toBe("raydium-v3");
+    expect(rayPool?.feeTierSource).toBe("raydium-v3");
+    const krOhlcv = await cgB.fetchPoolOhlcv(FIXTURE_POOLS.RAYDIUM_CLMM_SOL_USDC, "day", 30);
+    expect(krOhlcv.dataSource).toBe("kraken-spot");
+    expect(krOhlcv.candles.length).toBeGreaterThanOrEqual(10);
+  });
 });
