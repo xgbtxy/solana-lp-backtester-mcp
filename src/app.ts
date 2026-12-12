@@ -397,23 +397,23 @@ function buildOpenApiSpec(origin: string, x402: X402Config) {
     },
     servers: [{ url: origin }],
     paths: {
-      "/health": { get: { summary: "Service health, network, and Solana USDC configuration", responses: okJson } },
-      "/api/pools": { get: { summary: "List top Solana DEX pools from CoinGecko Onchain", responses: okJson } },
+      "/health": { get: { summary: "Service health, network, and Solana USDC configuration", security: [], responses: okJson } },
+      "/api/pools": { get: { summary: "List top Solana DEX pools from CoinGecko Onchain", security: [], responses: okJson } },
       "/api/lp-plan": {
-        get: { summary: "Compute Fee APR, V2 & CLMM Impermanent Loss, time-in-range, and -50%..+100% stress matrix", parameters: lpQueryParams, responses: okJson },
-        post: { summary: "Compute LP Position Plan from JSON payload", requestBody: lpRequestBody, responses: okJson },
+        get: { summary: "Compute Fee APR, V2 & CLMM Impermanent Loss, time-in-range, and -50%..+100% stress matrix", security: [], parameters: lpQueryParams, responses: okJson },
+        post: { summary: "Compute LP Position Plan from JSON payload", security: [], requestBody: lpRequestBody, responses: okJson },
       },
       "/api/backtest": {
-        get: { summary: "Run survivorship-bias-free DEX rule strategy backtest with pool fee + dynamic AMM slippage", parameters: backtestQueryParams, responses: okJson },
-        post: { summary: "Run survivorship-bias-free DEX strategy backtest from JSON payload", requestBody: backtestRequestBody, responses: okJson },
+        get: { summary: "Run survivorship-bias-free DEX rule strategy backtest with pool fee + dynamic AMM slippage", security: [], parameters: backtestQueryParams, responses: okJson },
+        post: { summary: "Run survivorship-bias-free DEX strategy backtest from JSON payload", security: [], requestBody: backtestRequestBody, responses: okJson },
       },
       "/api/compare": {
-        get: { summary: "Compare 2-5 Solana pools side by side across Raydium, Orca, and Meteora", responses: okJson },
+        get: { summary: "Compare 2-5 Solana pools side by side across Raydium, Orca, and Meteora", security: [], responses: okJson },
       },
-      "/actions.json": { get: { summary: "Solana Actions / Blinks v2 domain routing rules", responses: okJson } },
+      "/actions.json": { get: { summary: "Solana Actions / Blinks v2 domain routing rules", security: [], responses: okJson } },
       "/api/actions/lp-audit": {
-        get: { summary: "Solana Actions / Blinks v2 LP Audit metadata card", responses: okJson },
-        post: { summary: "Build unsigned Base64 Solana Legacy Memo v2 LP Audit transaction", responses: okJson },
+        get: { summary: "Solana Actions / Blinks v2 LP Audit metadata card", security: [], responses: okJson },
+        post: { summary: "Build unsigned Base64 Solana Legacy Memo v2 LP Audit transaction", security: [], responses: okJson },
       },
       "/premium/lp-plan": {
         get: {
@@ -458,6 +458,7 @@ function buildOpenApiSpec(origin: string, x402: X402Config) {
       "/mcp": {
         post: {
           summary: "Streamable HTTP MCP JSON-RPC 2.0 endpoint (plan_solana_lp, backtest_dex_strategy, compare_solana_pools, get_lp_audit_blink)",
+          security: [],
           responses: okJson,
         },
       },
