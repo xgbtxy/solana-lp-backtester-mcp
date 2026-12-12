@@ -1,0 +1,16 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.xgbtxy/solana-lp-backtester-mcp",
+  "description": "Solana Raydium/Orca/Meteora LP Planner & DEX Backtester MCP (Data powered by CoinGecko API).",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/xgbtxy/solana-lp-backtester-mcp",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://solana-lp-backtester-mcp.yan8925298.workers.dev/mcp"
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "solana-lp-backtester-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Solana Raydium/Orca/Meteora LP Position Planner, Survivorship-Bias-Free DEX Backtester, Blinks v2 & x402 v2 Solana USDC MCP Server - Data powered by CoinGecko API",
+  "license": "MIT",
+  "homepage": "https://solana-lp-backtester-mcp.yan8925298.workers.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xgbtxy/solana-lp-backtester-mcp.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "hono": "^4.7.10",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261203.1",
+    "typescript": "^5.8.2",
+    "vitest": "^3.2.4",
+    "wrangler": "^4.171.0"
+  }
+}

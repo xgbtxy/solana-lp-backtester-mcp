@@ -1,0 +1,15 @@
+{
+  "name": "solana-lp-backtester-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-06-01",
+  "compatibility_flags": ["nodejs_compat", "fetch_redirect_error"],
+  "vars": {
+    "PUBLIC_ORIGIN": "https://solana-lp-backtester-mcp.yan8925298.workers.dev",
+    "COINGECKO_PLAN": "pro",
+    "SOLANA_RPC_URL": "https://solana-rpc.publicnode.com",
+    "X402_PAY_TO": "BZzBzvG71psSKW9GHovEQvdhoF6hRNVJe6yWEyjYP1k3",
+    "X402_PRICE_USDC": "0.02",
+    "X402_FACILITATOR_URL": "https://x402.org/facilitator",
+    "X402_DEV_MODE": "0"
+  }
+}

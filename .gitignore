@@ -1,0 +1,12 @@
+node_modules/
+.wrangler/
+dist/
+coverage/
+package-lock.json
+.env
+.env.*
+!.env.example
+.dev.vars
+.sieve/
+*.tsbuildinfo
+.DS_Store
