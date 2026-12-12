@@ -322,6 +322,53 @@ function buildX402Discovery(origin: string, x402: X402Config) {
 
 function buildOpenApiSpec(origin: string, x402: X402Config) {
   const amountFixed = (Number(usdToAtomicUsdc(x402.priceUsdc)) / 1_000_000).toFixed(6);
+  const lpInputSchema = {
+    type: "object",
+    properties: {
+      pool: { type: "string", default: "SOL/USDC", description: "Solana pool address or query (e.g. raydium-sol-usdc, SOL/USDC)" },
+      notionalUsd: { type: "number", minimum: 10, maximum: 10000000, default: 2500, description: "LP deposit size in USD" },
+      rangePct: { type: "number", minimum: 1, maximum: 95, default: 20, description: "Symmetric +/- percentage range around spot price" },
+      pMin: { type: "number", description: "Optional explicit lower bound price (USD)" },
+      pMax: { type: "number", description: "Optional explicit upper bound price (USD)" },
+      horizonDays: { type: "integer", minimum: 1, maximum: 365, default: 30, description: "Projection horizon in days" },
+      demo: { type: "boolean", default: false, description: "Set true for deterministic offline fixture mode" },
+    },
+  };
+  const backtestInputSchema = {
+    type: "object",
+    properties: {
+      pool: { type: "string", default: "SOL/USDC", description: "Solana pool address or query (e.g. raydium-sol-usdc, SOL/USDC)" },
+      strategy: { type: "string", enum: ["sma_cross", "rsi_reversion", "momentum_breakout"], default: "sma_cross", description: "Rule-based causal trading strategy" },
+      timeframe: { type: "string", enum: ["day", "hour"], default: "day", description: "OHLCV candle timeframe" },
+      limit: { type: "integer", minimum: 15, maximum: 120, default: 45, description: "Number of historical candles" },
+      initialCapitalUsd: { type: "number", minimum: 10, maximum: 10000000, default: 1000, description: "Initial backtest capital in USD" },
+      tradeSizeFraction: { type: "number", minimum: 0.1, maximum: 1.0, default: 0.5, description: "Fraction of equity deployed per entry" },
+      demo: { type: "boolean", default: false, description: "Set true for deterministic offline fixture mode" },
+    },
+  };
+  const lpQueryParams = [
+    { name: "pool", in: "query", required: false, description: "Solana pool address or pair query", schema: { type: "string", default: "SOL/USDC" } },
+    { name: "notionalUsd", in: "query", required: false, description: "LP deposit size in USD", schema: { type: "number", default: 2500 } },
+    { name: "rangePct", in: "query", required: false, description: "Symmetric +/- percentage range", schema: { type: "number", default: 20 } },
+    { name: "horizonDays", in: "query", required: false, description: "Projection horizon days", schema: { type: "integer", default: 30 } },
+    { name: "demo", in: "query", required: false, description: "1 = offline fixtures", schema: { type: "string" } },
+  ];
+  const backtestQueryParams = [
+    { name: "pool", in: "query", required: false, description: "Solana pool address or pair query", schema: { type: "string", default: "SOL/USDC" } },
+    { name: "strategy", in: "query", required: false, description: "sma_cross | rsi_reversion | momentum_breakout", schema: { type: "string", default: "sma_cross" } },
+    { name: "timeframe", in: "query", required: false, description: "day | hour", schema: { type: "string", default: "day" } },
+    { name: "limit", in: "query", required: false, description: "Historical candle limit (15..120)", schema: { type: "integer", default: 45 } },
+    { name: "initialCapitalUsd", in: "query", required: false, description: "Initial backtest capital USD", schema: { type: "number", default: 1000 } },
+    { name: "demo", in: "query", required: false, description: "1 = offline fixtures", schema: { type: "string" } },
+  ];
+  const lpRequestBody = {
+    required: false,
+    content: { "application/json": { schema: lpInputSchema } },
+  };
+  const backtestRequestBody = {
+    required: false,
+    content: { "application/json": { schema: backtestInputSchema } },
+  };
   const okJson = {
     "200": {
       description: "Successful quantitative JSON response with Solana Memo v2 SHA-256 attestation",
@@ -353,12 +400,12 @@ function buildOpenApiSpec(origin: string, x402: X402Config) {
       "/health": { get: { summary: "Service health, network, and Solana USDC configuration", responses: okJson } },
       "/api/pools": { get: { summary: "List top Solana DEX pools from CoinGecko Onchain", responses: okJson } },
       "/api/lp-plan": {
-        get: { summary: "Compute Fee APR, V2 & CLMM Impermanent Loss, time-in-range, and -50%..+100% stress matrix", responses: okJson },
-        post: { summary: "Compute LP Position Plan from JSON payload", responses: okJson },
+        get: { summary: "Compute Fee APR, V2 & CLMM Impermanent Loss, time-in-range, and -50%..+100% stress matrix", parameters: lpQueryParams, responses: okJson },
+        post: { summary: "Compute LP Position Plan from JSON payload", requestBody: lpRequestBody, responses: okJson },
       },
       "/api/backtest": {
-        get: { summary: "Run survivorship-bias-free DEX rule strategy backtest with pool fee + dynamic AMM slippage", responses: okJson },
-        post: { summary: "Run survivorship-bias-free DEX strategy backtest from JSON payload", responses: okJson },
+        get: { summary: "Run survivorship-bias-free DEX rule strategy backtest with pool fee + dynamic AMM slippage", parameters: backtestQueryParams, responses: okJson },
+        post: { summary: "Run survivorship-bias-free DEX strategy backtest from JSON payload", requestBody: backtestRequestBody, responses: okJson },
       },
       "/api/compare": {
         get: { summary: "Compare 2-5 Solana pools side by side across Raydium, Orca, and Meteora", responses: okJson },
@@ -371,6 +418,7 @@ function buildOpenApiSpec(origin: string, x402: X402Config) {
       "/premium/lp-plan": {
         get: {
           summary: "x402 v2 Solana USDC paid institutional LP Position Plan & Memo v2 proof",
+          parameters: lpQueryParams,
           "x-payment-info": {
             price: { mode: "fixed", currency: "USD", amount: amountFixed },
             protocols: [{ x402: {} }],
@@ -379,6 +427,7 @@ function buildOpenApiSpec(origin: string, x402: X402Config) {
         },
         post: {
           summary: "x402 v2 Solana USDC paid institutional LP Position Plan (POST)",
+          requestBody: lpRequestBody,
           "x-payment-info": {
             price: { mode: "fixed", currency: "USD", amount: amountFixed },
             protocols: [{ x402: {} }],
@@ -389,6 +438,7 @@ function buildOpenApiSpec(origin: string, x402: X402Config) {
       "/premium/backtest": {
         get: {
           summary: "x402 v2 Solana USDC paid survivorship-bias-free DEX Backtest dossier & full trade ledger",
+          parameters: backtestQueryParams,
           "x-payment-info": {
             price: { mode: "fixed", currency: "USD", amount: amountFixed },
             protocols: [{ x402: {} }],
@@ -397,6 +447,7 @@ function buildOpenApiSpec(origin: string, x402: X402Config) {
         },
         post: {
           summary: "x402 v2 Solana USDC paid survivorship-bias-free DEX Backtest dossier (POST)",
+          requestBody: backtestRequestBody,
           "x-payment-info": {
             price: { mode: "fixed", currency: "USD", amount: amountFixed },
             protocols: [{ x402: {} }],
